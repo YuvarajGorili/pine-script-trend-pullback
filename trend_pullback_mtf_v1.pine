@@ -1,0 +1,179 @@
+//@version=6
+strategy(
+     "Trend + Pullback MTF v1",
+     overlay=true,
+     initial_capital=100000,
+     pyramiding=0,
+     process_orders_on_close=true,
+     calc_on_every_tick=false
+     )
+
+//==================================================
+// INPUTS
+//==================================================
+trendTF      = input.timeframe("60", "Trend timeframe")
+pullbackTF   = input.timeframe("15", "Pullback timeframe")
+entryTF      = input.timeframe("5", "Entry timeframe")
+fastEMA      = input.int(20, "Fast EMA", minval=1)
+slowEMA      = input.int(50, "Slow EMA", minval=2)
+rewardRisk   = input.float(1.5, "Target (R)", minval=0.1, step=0.1)
+sessionUTC   = input.session("0700-1600", "Trading session (UTC)")
+maxTrades    = input.int(2, "Maximum trades per day", minval=1)
+stopLookback = input.int(3, "Pullback stop lookback (15M bars)", minval=1)
+touchBuffer  = input.float(0.15, "EMA touch tolerance (%)", minval=0, step=0.05)
+
+//==================================================
+// 1. HIGHER-TIMEFRAME TREND
+// Use the last COMPLETED 1H candle to avoid
+// using a developing hourly EMA.
+//==================================================
+ema20_1h = request.security(
+     syminfo.tickerid, trendTF,
+     ta.ema(close, fastEMA)[1],
+     lookahead=barmerge.lookahead_on)
+ema50_1h = request.security(
+     syminfo.tickerid, trendTF,
+     ta.ema(close, slowEMA)[1],
+     lookahead=barmerge.lookahead_on)
+
+longTrend  = ema20_1h > ema50_1h
+shortTrend = ema20_1h < ema50_1h
+
+//==================================================
+// 2. 15-MINUTE PULLBACK AND CONFIRMATION
+// Pullback candle touches EMA20 within tolerance.
+// Confirmation closes beyond previous candle high/low.
+//==================================================
+pbEMA = request.security(
+     syminfo.tickerid, pullbackTF,
+     ta.ema(close, fastEMA)[1],
+     lookahead=barmerge.lookahead_on)
+pbLow = request.security(
+     syminfo.tickerid, pullbackTF,
+     low[1],
+     lookahead=barmerge.lookahead_on)
+pbHigh = request.security(
+     syminfo.tickerid, pullbackTF,
+     high[1],
+     lookahead=barmerge.lookahead_on)
+pbClose = request.security(
+     syminfo.tickerid, pullbackTF,
+     close[1],
+     lookahead=barmerge.lookahead_on)
+pbOpen = request.security(
+     syminfo.tickerid, pullbackTF,
+     open[1],
+     lookahead=barmerge.lookahead_on)
+previousHigh = request.security(
+     syminfo.tickerid, pullbackTF,
+     high[2],
+     lookahead=barmerge.lookahead_on)
+previousLow = request.security(
+     syminfo.tickerid, pullbackTF,
+     low[2],
+     lookahead=barmerge.lookahead_on)
+structureLow = request.security(
+     syminfo.tickerid, pullbackTF,
+     ta.lowest(low, stopLookback)[1],
+     lookahead=barmerge.lookahead_on)
+structureHigh = request.security(
+     syminfo.tickerid, pullbackTF,
+     ta.highest(high, stopLookback)[1],
+     lookahead=barmerge.lookahead_on)
+
+touchDistance = pbEMA * touchBuffer / 100.0
+
+touchedEMA = pbLow <= pbEMA + touchDistance and
+     pbHigh >= pbEMA - touchDistance
+
+bullConfirmation = pbClose > pbOpen and
+     pbClose > previousHigh
+
+bearConfirmation = pbClose < pbOpen and
+     pbClose < previousLow
+
+//==================================================
+// 3. 5-MINUTE ENTRY
+// Use completed 15M signals only once.
+// Intended to run on the 5-minute chart.
+//==================================================
+newPullbackBar = timeframe.change(pullbackTF)
+
+longSetup = newPullbackBar and longTrend and
+     touchedEMA and bullConfirmation
+
+shortSetup = newPullbackBar and shortTrend and
+     touchedEMA and bearConfirmation
+
+//==================================================
+// 4. UTC SESSION AND DAILY TRADE LIMIT
+//==================================================
+inSession = not na(time(
+     timeframe.period, sessionUTC, "UTC"))
+
+utcDay = time("D", "0000-2359", "UTC")
+var int tradesToday = 0
+
+if na(utcDay[1]) or utcDay != utcDay[1]
+    tradesToday := 0
+
+//==================================================
+// 5. ENTRY, STRUCTURE STOP AND 1.5R TARGET
+//==================================================
+var float activeStop = na
+var float activeTarget = na
+
+canTrade = inSession and tradesToday < maxTrades and
+     strategy.position_size == 0
+
+if canTrade and longSetup and structureLow < close
+    activeStop := structureLow
+    risk = close - activeStop
+    activeTarget := close + risk * rewardRisk
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long Exit", from_entry="Long",
+         stop=activeStop, limit=activeTarget)
+    tradesToday += 1
+
+else if canTrade and shortSetup and structureHigh > close
+    activeStop := structureHigh
+    risk = activeStop - close
+    activeTarget := close - risk * rewardRisk
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short Exit", from_entry="Short",
+         stop=activeStop, limit=activeTarget)
+    tradesToday += 1
+
+// Keep exit orders active while a position is open.
+if strategy.position_size > 0
+    strategy.exit("Long Exit", from_entry="Long",
+         stop=activeStop, limit=activeTarget)
+
+if strategy.position_size < 0
+    strategy.exit("Short Exit", from_entry="Short",
+         stop=activeStop, limit=activeTarget)
+
+//==================================================
+// 6. VISUALS
+//==================================================
+plot(ema20_1h, "Confirmed 1H EMA20",
+     color=color.green, linewidth=2)
+plot(ema50_1h, "Confirmed 1H EMA50",
+     color=color.red, linewidth=2)
+
+plotshape(longSetup and inSession,
+     title="Bullish confirmation",
+     style=shape.triangleup,
+     location=location.belowbar,
+     color=color.lime,
+     size=size.small)
+
+plotshape(shortSetup and inSession,
+     title="Bearish confirmation",
+     style=shape.triangledown,
+     location=location.abovebar,
+     color=color.red,
+     size=size.small)
+
+bgcolor(longTrend ? color.new(color.green, 93) :
+     shortTrend ? color.new(color.red, 93) : na)
